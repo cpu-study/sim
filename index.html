@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>CPUシミュレータ</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+    <!-- シミュレータ全体。#appは設計どおりの大きさ（幅1000px）で配置し、script.jsのfitAppToViewport()が
+         ブラウザの表示領域に収まる倍率でまとめて拡大・縮小する（#app-viewportは、拡大・縮小後の
+         大きさ分の場所だけを取る枠）。そのため、ブラウザを小さくしても各部の配置関係は変わらない -->
+    <div id="app-viewport">
+    <div id="app">
+
+    <header id="app-header">
+        <div id="header-top">
+            <h1>CPUシミュレータ</h1>
+            <div id="toolbar">
+                <button id="run-button">実行</button>
+                <button id="step-button">1行実行</button>
+                <button id="reset-button">リセット</button>
+                <div id="speed-control">
+                    <span class="footer-label">速度：</span>
+                    <input type="range" id="speed-slider" min="0" max="100" value="50">
+                </div>
+                <div id="notation-control">
+                    <span class="footer-label">学習モード：</span>
+                    <button class="notation-button selected" data-mode="beginner">初心者用</button>
+                    <button class="notation-button" data-mode="assembly">上級者用</button>
+                </div>
+                <!-- Aレジスタ・Bレジスタ・プログラムカウンタ・IN/OUTの値を表示する
+                     ステータス欄は廃止した。レジスタの値はCPU構成図内の表示（diagram-register-*-value等）
+                     で確認できる。入力値の設定欄だけはここに残している -->
+                <div class="status-box" id="input-values-box">
+                    入力値（カンマ区切り）：
+                    <input type="text" id="input-values-field" placeholder="例: 5, 8, 3">
+                    <span id="input-values-position">(0/0)</span>
+                </div>
+                <span id="status">まだ実行していません</span>
+            </div>
+        </div>
+    </header>
+
+    <main id="main-columns">
+        <!-- CPU構成図の上側バス ⇔ 実際のプログラムメモリ表への接続。
+             #diagram-column は幅680px固定・overflow:autoのため、CPU構成図側のSVG内で
+             横方向にはみ出す描画は画面上で切れてしまう（縦方向はスクロールで見えるが、
+             横方向は実質見えなくなる）。そのため、上側バスは「左端から右端まで1本の
+             連続したSVGパス」として、CPU構成図とプログラムメモリ表の両方にまたがる
+             #main-columns全体を覆うこの別SVGだけで描画する（CPU構成図側のtop-bus-lineは
+             見た目には表示しない位置参照用。updateProgmemConnector()参照）。
+             線と矢印は別要素をつなぎ合わせず、両端に矢印付きの1つのpolygon（多角形）として
+             直接描画している。marker-start/marker-endを使うと、線の太さと矢印のサイズの
+             違いから変わり目に段差ができたり、別要素のmarkerが線に隠れて見えたりする
+             問題があったため、線の矩形と両端の三角形を1つの途切れない図形として
+             組み立てることで、継ぎ目のない自然な矢印にしている。
+             #diagram-columnより手前（z-index高）に表示することで、CPU構成図の背景の
+             上にもこのバスが途切れず描かれる（style.css参照） -->
+        <svg id="progmem-row-connector" xmlns="http://www.w3.org/2000/svg">
+            <!-- 上側バス全体（両端に矢印付き）。未使用は白、使用中（.active）はオレンジ色で、
+                 同じ図形の色だけを切り替える。形はupdateProgmemConnector()が設定する
+                 （arrows.jsのplaceArrow）。転送中の数値（.arrow-token）も、実行時に
+                 このSVGの中へ描かれる -->
+            <polygon id="path-control-to-progmem" class="bus-arrow"></polygon>
+        </svg>
+        <!-- CPU構成図の下側バス ⇔ 実際のデータメモリ表への接続。
+             progmem-row-connectorと同じ理由・同じ考え方（#diagram-columnが幅680px固定・
+             overflow:autoで横方向のはみ出しは見えなくなるため、下側バスも左端から右端まで
+             1本の連続したSVGパスとしてこの別SVGだけで描画する）。下側バスは
+             「下側クラスタ」としてデータメモリ表の位置に追従して動く
+             （updateBottomClusterOffset）ため、この接続はいつも水平なまま結べる。
+             （updateDatamemConnector()参照）。 -->
+        <svg id="datamem-row-connector" xmlns="http://www.w3.org/2000/svg">
+            <!-- 下側バス全体（両端に矢印付き）。LOAD・STORE・IN・OUTどちらの方向でも
+                 方向による色分けはせず、同じ図形の色だけを白とオレンジ色で切り替える。
+                 形はupdateDatamemConnector()が設定する。転送中の数値も、実行時に
+                 このSVGの中を動く -->
+            <polygon id="path-datamem-ext-to-table" class="bus-arrow"></polygon>
+        </svg>
+        <!-- 制御装置 ⇔ 実行中のプログラムメモリの行への黒い矢印。
+             #progmem-row-connector / #datamem-row-connectorと同じく#main-columns全体を覆い、
+             制御装置の右端（固定）から、実際のプログラムメモリ表で実行中（.executing）の行まで、
+             IN/OUT装置を避けて橋渡しする。実行中の行はプログラムメモリの行数や挿入・削除に
+             応じて位置が変わるため、固定座標では描けない（updateControlToRowConnector()参照）。
+             実行していないとき（executingAddressがnull）は矢印を表示しない -->
+        <svg id="control-row-connector" xmlns="http://www.w3.org/2000/svg">
+            <path id="path-control-to-current-row" class="control-row-arrow" marker-end="url(#arrowhead)" d=""></path>
+        </svg>
+        <section id="diagram-column">
+            <svg id="cpu-diagram" viewBox="0 0 520 300" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                    <!-- 矢印（線の太さに関係なく一定の大きさ）。色は線の色に追従する。
+                         auto-start-reverse により、線の始点側に付けた場合は外向きの矢印になる -->
+                    <marker id="arrowhead" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="12" refY="6" orient="auto-start-reverse">
+                        <path d="M0,0 L12,6 L0,12 Z" fill="context-stroke"></path>
+                    </marker>
+                </defs>
+
+                <!-- 上側（上側共通線・制御装置・プログラムメモリ表への接続）は常に固定。
+                     下側（下側共通線・Aレジスタ・Bレジスタ・演算器・IN/OUTと、それらを結ぶ矢印）は
+                     #diagram-bottom-group としてまとめ、プログラムメモリの行数に応じて変わる
+                     データメモリ表の実際の位置に合わせ、script.js側でtranslateを書き換えて
+                     上下に動かす（内部の座標・間隔そのものは変更しない）。
+                     縦方向の基準座標：上側バス y=12、下側バス y=388（下側は移動量ぶんずれる） -->
+                <g class="bus-static">
+                    <!-- 上側バスは、ここから実際のプログラムメモリ表まで「1本の連続したSVGパス」
+                         （両端に矢印付き）として #progmem-row-connector 側でまとめて描画する
+                         （updateProgmemConnector()参照）。この要素自体は見た目には表示しない
+                         （class="bus-position-reference"はfill:none）が、左端の矢印の先端位置
+                         （x=20。この図形の境界の最も左の点）をJS側がgetBoundingClientRect()で
+                         読み取り、上側バス全体の左端の基準座標として使うために、形・位置はそのまま
+                         残している。あらかじめ値を入れており、JSで毎回計算し直す必要はない -->
+                    <!-- 上側バスの中心線をプログラムメモリ表の上端の高さに揃えるため、
+                         script.js側（updateTopBusOffset）がこのグループのtranslateを書き換えて
+                         上下に動かす（下側クラスタと同じ考え方） -->
+                    <g id="diagram-top-bus-group" transform="translate(0, 0)">
+                        <polygon id="top-bus-line" class="bus-position-reference" points="680,8 36,8 36,4 20,12 36,20 36,16 680,16"></polygon>
+                    </g>
+                    <!-- 上側バス → 制御装置（命令の取り込み）。制御装置は固定のまま、
+                         上側バスの移動量に合わせてscript.js側（updateTopBusToControlStub）が
+                         形を設定する。始点はバスの下に隠れ、先端は制御装置の上端に当てる -->
+                    <polygon id="path-top-bus-to-control" class="bus-arrow"></polygon>
+                    <!-- 制御装置（固定） → 下側共通線（データメモリの位置に応じて上下する）。
+                         制御装置と下側クラスタをまたぐため、下側クラスタの移動量に合わせて
+                         script.js側（updateControlToBottomBusStub）が長さを伸縮させる。
+                         制御装置から下側へ指示（信号）が伝わることが分かるよう、先端は
+                         下向き（バス側）だけに付ける -->
+                    <polygon id="path-control-to-bottom-bus" class="bus-arrow"></polygon>
+                </g>
+
+                <!-- 装置のボックス（制御装置だけは固定なのでここに残す）。
+                     「制御装置」の文字の下に、実行中の命令の種類（例：「（ロード命令）」）を
+                     表示するぶん、箱を縦に広げている（高さ60→80）。
+                     script.js側のrenderCurrentInstruction()が、実行中の命令（executingAddress）
+                     に応じてcontrol-unit-category の内容を書き換える -->
+                <g class="cpu-units">
+                    <g>
+                        <rect id="unit-control" class="cpu-unit-box" x="170" y="60" width="160" height="64"></rect>
+                        <text class="cpu-unit-label" x="250" y="86">制御装置</text>
+                        <text id="control-unit-category" class="control-unit-category-label" x="250" y="108"></text>
+                    </g>
+                </g>
+
+                <!-- 下側クラスタ：下側共通線・Aレジスタ・Bレジスタ・演算器・IN/OUTと、
+                     それらを結ぶ矢印をすべてまとめたグループ。translateで一体として上下に動かす
+                     （script.js側のupdateBottomClusterOffsetが書き換える。初期値は移動なし）。 -->
+                <g id="diagram-bottom-group" transform="translate(0, 0)">
+                    <!-- 演算装置全体を囲む大きな枠（元のシミュレータ画像に合わせた構成）。
+                         内部にAレジスタ・Bレジスタ・演算器
+                         （＋－の輪郭）をまとめて配置する。枠自体はfillなし（枠線のみ）で、
+                         中の各要素を隠さないようにしている。
+                         上辺は下側バスの高さ（y=384、バス自身の上端）に合わせてあり、
+                         バスの直下から演算装置がひとまとまりに見えるようにしている。
+                         左右はAレジスタ左端（x=40）・Bレジスタ右端（x=390）から、それぞれ
+                         同じ余白（25）を空けた位置（x=15〜415）にしている。
+                         下端は、CPU構成図の黄色い背景の下端（＝データメモリ表の下端）に合わせて
+                         script.js側（updateAluLayout）が毎回heightを書き換え、下方向にできる限り
+                         広げている（上端・左右の位置は変えない。ここのheightは初期値）。
+                         CPU構成図のSVG自体のviewBoxの高さは、背景の高さを決めてしまわないよう
+                         下側クラスタの上部（545）までにとどめ、それより下の枠・演算器は
+                         overflow:visibleではみ出して描画する。
+                         この枠をグループの先頭（下側バスより前）に置くことで、SVGの描画順序上、
+                         バス本体・バスへの矢印は必ずこの枠より後に描かれ、枠線がバスの線や
+                         矢印を隠すことがないようにしている -->
+                    <rect id="unit-alu-group-frame" class="cpu-unit-group-frame" x="15" y="375.5" width="370" height="330" rx="8"></rect>
+                    <!-- 「演算装置」のラベル。Aレジスタ（右端x=180）とBレジスタ（左端x=250）の
+                         間の中央（x=200）、下側バスの下端（y=400.5）とレジスタの上端（y=464.5）の
+                         ちょうど中間の高さに置く -->
+                    <text class="cpu-unit-label" x="200" y="436" style="font-size:16px;">演算装置</text>
+
+                    <!-- 下側バスも、上側バス（top-bus-line）と同じ考え方で、ここから実際の
+                         データメモリ表まで「1本の連続したSVGパス」（両端に矢印付き）として
+                         #datamem-row-connector側でまとめて描画する（updateDatamemConnector()参照）。
+                         この要素自体は見た目には表示しない（class="bus-position-reference"は
+                         fill:none）が、左端の矢印の先端位置（x=20）をJS側がgetBoundingClientRect()で
+                         読み取り、下側バス全体の左端の基準座標として使うために、形・位置はそのまま
+                         残している（この要素自体のy座標は常に388のまま。下側クラスタ全体の上下移動は
+                         親の#diagram-bottom-groupのtranslateが担うので、ここでは触れない） -->
+                    <polygon id="bottom-bus-line" class="bus-position-reference" points="680,384 36,384 36,380 20,388 36,396 36,392 680,392"></polygon>
+
+                    <!-- 下側バス ⇔ IN/OUT・Aレジスタ・Bレジスタの縦の矢印。
+                         OUT・IN命令、LOAD・STORE命令で向きが変わるため両端に矢印を付ける
+                         （どの向きでも同じ1本を使い、方向による色分けはしない）。
+                         矢印の本体を太くして数値を入れられるようにしたため、バスの太さの
+                         分（バスの中心線y=388から±12.5）と矢印の長さ（64）を確保できるよう、
+                         IN/OUT・A・Bの位置を以前より離してある。
+                         形はscript.js側（updateClusterArrows）が設定する。
+                         バス側の先端はバスの縁（中心線から±12.5）に当てる（バスはCPU構成図より
+                         手前に描かれるため、中心線まで伸ばすと先端がバスの下に隠れてしまう） -->
+                    <polygon id="path-datamem-to-io" class="bus-arrow"></polygon>
+                    <polygon id="path-datamem-to-a" class="bus-arrow"></polygon>
+                    <polygon id="path-datamem-to-b" class="bus-arrow"></polygon>
+                    <!-- 演算器の縦位置は、演算装置の枠の下端に合わせてscript.js側（updateAluLayout）が
+                         毎回決め直す。A・Bから演算器への矢印も、そのたびに演算器の上辺まで
+                         伸ばし直す -->
+                    <polygon id="path-a-to-alu" class="bus-arrow"></polygon>
+                    <!-- Bレジスタ → 演算器の経路（Bから演算器へまっすぐつなぐ） -->
+                    <polygon id="path-b-to-alu" class="bus-arrow"></polygon>
+                    <!-- 演算器の出力 → Aレジスタへ戻る経路。元のシミュレータ画像と同じく、
+                         演算器の底辺からいったん下へ出て、枠の左側の余白（Aレジスタの左端より
+                         さらに外側）を通って上へ戻る「コの字」のルートにしている。
+                         演算器の底辺と枠の下端のちょうど中間の高さを通る
+                         （updateAluLayout()が演算器の位置に合わせて形を設定する） -->
+                    <polygon id="path-alu-to-a" class="bus-arrow"></polygon>
+
+                    <!-- IN/OUT装置は、制御装置（y=76〜156）から実行中のプログラムメモリの行へ伸びる
+                         黒い矢印（#control-row-connector）が通れるよう、下側バスのすぐ上に配置している。
+                         下側バスの上端（y=375.5）との間に、両端に矢印のある縦の矢印が入る長さ（64）を
+                         空けている -->
+                    <g>
+                        <rect id="unit-io" class="cpu-unit-box" x="340" y="267.5" width="140" height="44"></rect>
+                        <text class="cpu-unit-label" x="410" y="295.5">IN/OUT</text>
+                    </g>
+
+                    <g>
+                        <rect id="unit-a" class="cpu-unit-box" x="40" y="464.5" width="140" height="58"></rect>
+                        <text class="cpu-unit-label" x="110" y="488.5">
+                            <tspan x="110" dy="0">Aレジスタ</tspan>
+                            <tspan x="110" dy="20" id="diagram-register-a-value" class="cpu-unit-value">0</tspan>
+                        </text>
+                    </g>
+                    <g>
+                        <rect id="unit-b" class="cpu-unit-box" x="220" y="464.5" width="140" height="58"></rect>
+                        <text class="cpu-unit-label" x="290" y="488.5">
+                            <tspan x="290" dy="0">Bレジスタ</tspan>
+                            <tspan x="290" dy="20" id="diagram-register-b-value" class="cpu-unit-value">0</tspan>
+                        </text>
+                    </g>
+                    <g>
+                        <!-- 演算器（original-simulator.pngの形に合わせた、左右対称の輪郭）。
+                             上辺の左右に、A・Bからの線が入る2つの入力部分（幅70）があり、
+                             その間に台形のV字型の切り込み（上幅120→底幅92、深さ25）がある。
+                             左右の外側の辺は、上の入力部分の外端から底辺まで斜めに内側へ絞られる
+                             （単純な長方形や台形ではなく、元の画像と同じV字の切り込み形状）。
+                             頂点の順序：左上外端→左入力部分の内端→切り込みの左底→切り込みの右底
+                             →右入力部分の内端→右上外端→右下→左下（高さ73。
+                             縦位置はscript.js側のupdateAluLayout()が、底辺と演算装置の枠の下端の間に
+                             戻り矢印（太さ25）が通れる余白が残るよう毎回決め直す。形・大きさは変えない） -->
+                        <polygon id="unit-alu" class="cpu-unit-box" points="85,673 155,673 169,698 241,698 255,673 325,673 267,746 143,746"></polygon>
+                        <!-- 「演算器」のラベル。元の画像と同じく、輪郭の右側に常時表示する
+                             （命令表記モードに関係なく常に表示。「＋」「－」も同様に常時表示する） -->
+                        <text id="alu-label" class="cpu-unit-label" x="355" y="712" style="font-size:16px;">演算器</text>
+                        <text id="alu-operator-add" class="cpu-unit-operator" x="180" y="724">＋</text>
+                        <text id="alu-operator-sub" class="cpu-unit-operator" x="230" y="724">－</text>
+                    </g>
+                </g>
+            </svg>
+        </section>
+
+        <div id="memory-columns">
+            <section id="program-memory-column">
+                <div class="memory-heading">
+                    <h2>プログラムメモリ</h2>
+                    <!-- すべての命令（番地の指定を含む）を消して、全行を未使用に戻す。データメモリは変えない -->
+                    <button id="reset-program-memory-button" class="memory-reset-button">リセット</button>
+                </div>
+                <!-- 列の幅は固定（番地・命令・オペランドが収まる幅）。命令を設定しても
+                     表の幅が変わらないようにしている -->
+                <table class="memory-table program-memory-table">
+                    <colgroup>
+                        <col class="col-address">
+                        <col class="col-instruction">
+                        <col class="col-operand">
+                    </colgroup>
+                    <tbody id="program-memory-body"></tbody>
+                </table>
+            </section>
+
+            <section id="data-memory-column">
+                <div class="memory-heading">
+                    <h2>データメモリ</h2>
+                    <!-- すべての値を0に戻す。プログラムメモリは変えない -->
+                    <button id="reset-data-memory-button" class="memory-reset-button">リセット</button>
+                </div>
+                <!-- 列の幅は固定（番地・数値が収まる幅）。プログラムメモリより狭い -->
+                <table class="memory-table data-memory-table">
+                    <colgroup>
+                        <col class="col-address">
+                        <col class="col-value">
+                    </colgroup>
+                    <tbody id="data-memory-body"></tbody>
+                </table>
+            </section>
+        </div>
+
+        <!-- 命令編集（プログラムメモリの選択中の行に設定する命令の一覧）。メモリ表の右側に置き、
+             ボタンは2列で並べる（従来版シミュレータと同じ配置） -->
+        <div id="command-column">
+            <div id="instruction-editor">
+                <span class="footer-label">命令編集：</span>
+                <span>編集中の番地: <strong id="selected-address">未選択</strong></span>
+                <div id="instruction-buttons">
+                    <button class="instruction-button" data-opcode="LOAD_A">A ← □</button>
+                    <button class="instruction-button" data-opcode="LOAD_B">B ← □</button>
+                    <button class="instruction-button" data-opcode="STORE_A">A → □</button>
+                    <button class="instruction-button" data-opcode="STORE_B">B → □</button>
+                    <button class="instruction-button" data-opcode="JUMP_GT_ZERO">JUMP &gt;0</button>
+                    <button class="instruction-button" data-opcode="JUMP_Z">JUMP =0</button>
+                    <button class="instruction-button" data-opcode="ADD">＋</button>
+                    <button class="instruction-button" data-opcode="SUB">－</button>
+                    <button class="instruction-button" data-opcode="IN">IN</button>
+                    <button class="instruction-button" data-opcode="OUT">OUT</button>
+                    <button id="clear-button">クリア</button>
+                    <button id="insert-row-button">1行空ける</button>
+                    <button id="delete-row-button">1行消す</button>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    </div>
+    </div>
+
+    <script src="cpu-state.js"></script>
+    <script src="output-device-state.js"></script>
+    <script src="input-device-state.js"></script>
+    <script src="alu.js"></script>
+    <script src="control-unit.js"></script>
+    <script src="arrows.js"></script>
+    <script src="diagram.js"></script>
+    <script src="script.js"></script>
+
+</body>
+</html>

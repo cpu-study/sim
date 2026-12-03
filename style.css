@@ -1,0 +1,617 @@
+* {
+    box-sizing: border-box;
+}
+
+html {
+    min-height: 100%;
+    /* 横方向のスクロールは発生させない（各列の幅は固定のため）。縦方向は
+       既定のまま（visible）にしておき、中身が画面の高さを超えたらページ全体
+       （html/ブラウザ本来のスクロール）としてスクロールできるようにする。
+       bodyやその内側の列にoverflow:autoを付けてしまうと、そこだけの
+       部分スクロールになってしまうため使わない */
+    overflow-x: hidden;
+    /* 縦スクロールバーが出ても出なくても、表示できる幅が変わらないようにする
+       （バーが後から現れて、横スクロールが発生するのを防ぐ） */
+    scrollbar-gutter: stable;
+}
+
+body {
+    font-family: sans-serif;
+    margin: 0;
+    padding: 0.5em 0.75em;
+    color: #222;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3em;
+    min-height: 100%;
+}
+
+/* --- シミュレータ全体の拡大・縮小（レスポンシブ） ---
+   #appは設計どおりの大きさ（幅1000px）で配置され、script.jsのfitAppToViewport()が、
+   ブラウザの表示領域（幅・高さ）に収まる倍率をtransform: scale()で掛ける。
+   各部の大きさ・配置関係は設計のまま、全体が一緒に拡大・縮小される。
+   #app-viewportは、拡大・縮小後の大きさ（幅・高さ）だけの場所を取る枠で、
+   これにより横スクロールや余分な縦スクロールが出ない */
+#app-viewport {
+    flex: 0 0 auto;
+}
+
+#app {
+    /* CPU構成図（536）＋メモリ（213）＋命令編集（約190）＋列の間隔が収まる幅。
+       これより狭いと、命令編集が右へはみ出す */
+    width: 1000px;
+    transform-origin: 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3em;
+}
+
+h1 {
+    font-size: 1.3em;
+    margin: 0;
+}
+
+h2 {
+    font-size: 1em;
+    margin: 0 0 0.15em 0;
+}
+
+/* --- ヘッダー --- */
+
+#app-header {
+    flex: 0 0 auto;
+}
+
+/* タイトルの下に、操作ボタン類を左詰めで横並びに配置する
+   （以前はjustify-content:space-betweenでタイトルと同じ行の右側に
+   寄っていたが、画面左側にまとめるよう変更した） */
+#header-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3em 1em;
+}
+#toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5em;
+}
+
+#toolbar button {
+    padding: 0.35em 0.9em;
+    cursor: pointer;
+}
+
+#status {
+    margin-left: 0.5em;
+    font-weight: bold;
+}
+
+#speed-control {
+    display: flex;
+    align-items: center;
+    gap: 0.4em;
+}
+
+#speed-slider {
+    width: 140px;
+    cursor: pointer;
+}
+
+#notation-control {
+    display: flex;
+    align-items: center;
+    gap: 0.3em;
+}
+
+.notation-button {
+    padding: 0.3em 0.7em;
+    cursor: pointer;
+}
+
+.notation-button.selected {
+    background: #cce5ff;
+    border-color: #3399ff;
+    font-weight: bold;
+}
+
+.status-box {
+    border: 1px solid #999;
+    background: #f5f5f5;
+    padding: 0.3em 0.8em;
+    border-radius: 4px;
+    font-size: 0.95em;
+}
+
+/* IN命令用の入力値設定欄。他のstatus-boxと同じ見た目のまま、
+   テキスト入力と位置表示を横並びに収める */
+#input-values-box {
+    display: flex;
+    align-items: center;
+    gap: 0.4em;
+}
+
+#input-values-field {
+    width: 10em;
+}
+
+#input-values-position {
+    color: #666;
+    white-space: nowrap;
+}
+
+/* --- メインエリア：左にCPU構成図、右にプログラムメモリ・データメモリを縦並び --- */
+
+#main-columns {
+    position: relative;
+    display: flex;
+    gap: 1.5em;
+    flex: 0 0 auto;
+    /* 上側のバスを表の上端より高い位置に上げたため、バスの矢印の先端が背景の上端より
+       上にはみ出す。その分（下のbox-shadowで背景を上へ延ばす高さ）の余白を、ツールバーとの間に空ける */
+    margin-top: 11px;
+}
+
+/* CPU構成図とプログラムメモリ・データメモリの間には、flexのgap（白い隙間）を空けず、
+   その分を#diagram-columnの右側の余白（背景色付き）として持たせる
+   （#diagram-columnのflex-basis・padding-right参照）。CPU構成図のSVG自体の幅や、
+   右側の列の位置は以前と変わらない */
+#main-columns > #diagram-column {
+    margin-right: -1.5em;
+}
+
+/* 上側バス ⇔ プログラムメモリ表の接続。上側バスは「CPU構成図内の部分」と
+   「プログラムメモリ表までの橋渡し部分」を別々につなぎ合わせず、ここで1本の
+   連続したSVGパス（両端に矢印付き）として描く（updateProgmemConnector()参照）。
+   CPU構成図自体が行数に応じて上下に動くため、固定座標では追従できない。
+   #datamem-row-connectorと同じく#main-columns全体を覆い、CSSピクセルそのままの
+   座標系で、script.js側が実際の要素位置から毎回points属性を書き換える。
+   z-indexは#diagram-column（4）より大きい5にしている。バス全体がCPU構成図の
+   内側（#diagram-columnの不透明な背景の上）も通るため、それより手前に描画しないと
+   バスの左側部分が背景の下に隠れてしまう */
+#progmem-row-connector {
+    position: absolute;
+    /* 3つの接続用SVG（この要素・#datamem-row-connector・#control-row-connector）は
+       いずれも、矢印の先端などが要素の端にかかっても切れないよう、はみ出しても描画する */
+    overflow: visible;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 5;
+}
+
+/* 下側バス ⇔ データメモリ表の接続。#progmem-row-connectorと同じ理由・同じ考え方
+   （1本の連続したSVGパスとして描き、z-indexも同じく5にしている）。
+   データメモリ表は「1行空ける」「1行消す」でプログラムメモリの行数が変わるたびに
+   上下へ移動するため、固定座標では追従できない。#progmem-row-connectorと同じく
+   #main-columns全体を覆い、CSSピクセルそのままの座標系で、script.js側が実際の
+   要素位置から毎回points属性を書き換える。 */
+#datamem-row-connector {
+    position: absolute;
+    overflow: visible;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 5;
+}
+
+/* 制御装置 ⇔ 実行中のプログラムメモリの行への黒い矢印。上の2つと同じ理由・同じ考え方で
+   #main-columns全体を覆い、script.js側が実際の行の位置から毎回d属性を書き換える
+   （updateControlToRowConnector()参照）。
+   z-indexは#progmem-row-connector/#datamem-row-connectorと同じ5にしている。
+   #diagram-columnにCPU構成図の背景色（下のコメント参照）を付けたことで、
+   #diagram-columnの矩形全体が不透明になったため、それより手前に描画しないと、
+   制御装置からこの矢印が伸び始める最初の区間（#diagram-columnの内側を通る部分）が
+   背景の下に隠れてしまう。DOM上はこの要素が上の2つより後にあるため、重なっても
+   黒い矢印が手前に表示される */
+#control-row-connector {
+    position: absolute;
+    overflow: visible;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 5;
+}
+
+/* 実行中の行を指す黒い矢印そのもののスタイル。上下の太いバスとは役割が違う
+   （「どの行を実行しているか」を示すだけの細い案内線）ため、オレンジ色の強調表示とは
+   別に、常に黒で表示する。実行していないとき（d属性が空）は何も描画されない */
+.control-row-arrow {
+    fill: none;
+    stroke: #222;
+    stroke-width: 3;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+/* 完成イメージに合わせた、CPU構成図全体の薄い黄色の背景。
+   演算装置の大きな枠（.cpu-unit-group-frame）はfill:noneのままなので、
+   枠の内側もこの背景色がそのまま透けて見える（枠だけ白や灰色にならない） */
+#diagram-column {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: #fff5c2;
+    padding: 0.5em;
+    /* 右側のgap（1.5em）ぶんを背景色付きの余白にして、メモリ表と隙間なく接する */
+    padding-right: 2em;
+    /* メモリ表と接する右側の角は丸めない（角に白い隙間が見えないようにするため） */
+    border-radius: 4px 0 0 4px;
+    /* 以前はmin-height:0 + overflow:autoで、行数が増えたときにこの列の中だけで
+       縦スクロールさせていたが、ページ全体を縦スクロールできるようにするため、
+       中だけで区切らず、自然な高さのまま#main-columns・bodyへそのまま伸ばす。
+       幅は、SVGを含む内容部分の幅を以前（680px）と同じに保ったまま、
+       右側の余白（1.5em）ぶんだけ広げている。
+       SVG（viewBoxの幅520）を表示倍率1.0で表示する幅（520px）にしている。
+       装置の間隔を詰めて、構成図全体の横幅・高さを小さくしている */
+    flex: 0 0 calc(536px + 1.5em);
+    /* #progmem-row-connector / #datamem-row-connector / #control-row-connector は
+       いずれもposition:absolute + z-index:5を持ち、この#diagram-columnの不透明な
+       背景より手前（上）に描画される（上側バス・下側バス・黒い矢印のいずれも、
+       CPU構成図の内側を通る部分が背景の下に隠れないようにするため）。
+       そのため#diagram-column自身のz-indexの値はこれらとの重なりには影響しないが、
+       他の兄弟要素（#memory-columns等）との重なり順を安定させるため、
+       positionとz-indexは明示的に指定したままにしている */
+    position: relative;
+    z-index: 4;
+    /* 上側バスを上へ上げて背景の上端を越える分だけ、背景を上へ延ばす（レイアウトは変えない） */
+    box-shadow: 0 -13px 0 0 #fff5c2;
+}
+
+/* プログラムメモリ・データメモリをまとめて縦に並べる右側の列。
+   2つのメモリは同じ幅にして、左端・右端をそろえ、上下の隙間もあけずに積む */
+#memory-columns {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    flex: 0 0 auto;
+}
+
+#program-memory-column,
+#data-memory-column {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    /* 表の幅（200px。下の.memory-table）＋左右の余白。2つのメモリで同じ値にする */
+    width: calc(200px + 0.8em);
+    /* diagram-columnと同じ理由でmin-height:0 + overflow:autoを外し、
+       行数が増えた分はこの表の中だけでなくページ全体の縦スクロールで見えるようにする */
+    padding: 0.4em;
+}
+
+/* 見出しも2つのメモリで同じ大きさ・同じ位置（左端）にそろえる。
+   見出しの右側に、そのメモリ専用のリセットボタンを置く。行の高さは、リセットボタンを
+   置く前（文字の高さ1.3em＋下の余白0.15em）のまま固定して、表や構成図の位置が変わらないようにする */
+.memory-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    height: calc(1.3em + 0.15em);
+}
+
+#program-memory-column h2,
+#data-memory-column h2 {
+    font-size: 1em;
+    line-height: 1.3;
+    margin: 0;
+}
+
+.memory-reset-button {
+    align-self: center;
+    height: 1.35em;
+    padding: 0 0.6em;
+    font-size: 0.8em;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+/* 元のシミュレータに合わせた、メモリ全体（見出し～0〜9番地）の背景色。
+   CPU構成図と接する右側の角だけを丸め、2つが上下に接する辺は丸めない */
+#program-memory-column {
+    background: #e3f6fb;
+    border-radius: 0 4px 0 0;
+    /* CPU構成図の背景と同じだけ上へ延ばして、上端をそろえる */
+    box-shadow: 0 -13px 0 0 #e3f6fb;
+}
+
+#data-memory-column {
+    background: #eaf7d6;
+    border-radius: 0 0 4px 0;
+    /* 構成図の背景が表より低いときに、下の余白も同じ背景色で埋める */
+    flex: 1 1 auto;
+}
+#cpu-diagram {
+    /* 以前ここに「CPU構成図」の見出し（高さ24px＋下の余白2.4px）があった。見出しは削除したが、
+       図の位置（制御装置・レジスタなど）が変わらないよう、同じ高さの余白を残している */
+    margin-top: 26.4px;
+    width: 100%;
+    height: auto;
+    /* 下側クラスタ（#diagram-bottom-group）はデータメモリの位置に合わせて
+       translateで動かすため、行数が多いとSVG自身のviewBoxの高さを超えて
+       下へはみ出すことがある。SVGの既定（overflow:hidden相当）のままだと
+       そこで切れて見えなくなってしまうため、はみ出しても描画されるようにする
+       （#diagram-columnはoverflow:autoを持たないので、はみ出した分は
+       ページ全体の縦スクロールで確認できる） */
+    overflow: visible;
+}
+
+.cpu-unit-box {
+    fill: #f5f5f5;
+    stroke: #666;
+    stroke-width: 1.5;
+}
+
+/* 演算装置全体を囲む大きな枠（元のシミュレータ画像に合わせた構成）。
+   .cpu-unit-boxと違い、fillは付けない（内部のAレジスタ・Bレジスタ・演算器や、
+   上を通る矢印を隠さないようにするため）。枠線の太さ・色だけを揃えている */
+.cpu-unit-group-frame {
+    fill: none;
+    stroke: #666;
+    stroke-width: 1.5;
+}
+
+.cpu-unit-label {
+    font-family: sans-serif;
+    font-size: 20px;
+    fill: #222;
+    text-anchor: middle;
+    dominant-baseline: middle;
+}
+
+.cpu-unit-value {
+    font-weight: bold;
+    font-size: 20px;
+    fill: #c0392b;
+}
+
+.cpu-unit-operator {
+    font-family: sans-serif;
+    font-weight: 600;
+    font-size: 28px;
+    fill: #999;
+    text-anchor: middle;
+    dominant-baseline: middle;
+    transition: fill 0.2s ease, font-size 0.2s ease;
+}
+
+.cpu-unit-operator.active {
+    font-weight: 900;
+    font-size: 38px;
+    fill: #d32f2f;
+}
+
+/* 制御装置の枠内、「制御装置」の文字の下に表示する、実行中の命令の種類
+   （例：「（ロード命令）」）。本体のラベルより小さく、落ち着いた色にして、
+   主役の「制御装置」の文字を邪魔しないようにしている。空文字のときは何も表示されない */
+.control-unit-category-label {
+    font-family: sans-serif;
+    font-size: 14px;
+    fill: #444;
+    text-anchor: middle;
+    dominant-baseline: middle;
+}
+
+.cpu-unit-box.active {
+    fill: #ffe0cc;
+    stroke: #ff5722;
+    stroke-width: 3;
+    transition: fill 0.2s ease, stroke 0.2s ease, stroke-width 0.2s ease;
+}
+
+/* 実際に値が書き換わった装置は、関わっただけの装置よりも強く強調する */
+.cpu-unit-box.active.changed {
+    fill: #ffab7a;
+    stroke: #d32f2f;
+    stroke-width: 4.5;
+}
+
+/* CPU構成図内の矢印（バス・各装置をつなぐ縦の矢印・演算器からの戻り矢印）は、すべて
+   「線＋矢印の先端」が一体になった1つの<polygon>で描く（形はarrows.jsが組み立てる）。
+   本体を太くして、転送中の数値（.arrow-token）を矢印の内側に表示できるようにしている。
+   通常は白色、実行中（.active）はオレンジ色で、どちらも黒い輪郭線を付ける。
+   バスはCPU構成図の外側（色のない隙間）も通るが、CPU構成図の背景がメモリ表まで
+   隙間なく続くため、黒い輪郭線ではっきり縁取れる */
+.bus-arrow {
+    fill: #ffffff;
+    stroke: #000000;
+    stroke-width: 1;
+    stroke-linejoin: miter;
+    transition: fill 0.2s ease;
+}
+
+.bus-arrow.active {
+    fill: #ff5722;
+}
+
+/* 制御信号の点滅（diagram.jsのstartControlSignalBlink）。点滅中は色の切り替えを
+   なめらかにせず、オレンジ色と白色をはっきり交互に見せる */
+.bus-arrow.blinking {
+    transition: none;
+}
+
+.bus-arrow.blink-on {
+    fill: #ff5722;
+}
+
+/* 矢印の内側を転送中の数値（arrows.jsが矢印の中心線に沿って動かす）。
+   文字の大きさ（24px）はarrows.jsのTOKEN_FONT_SIZEで指定する。
+   白・オレンジのどちらの矢印の上でも読めるよう、文字は黒い太字にする */
+.arrow-token {
+    fill: #000000;
+    font-family: sans-serif;
+    font-weight: bold;
+    text-anchor: middle;
+    dominant-baseline: central;
+    pointer-events: none;
+}
+
+/* CPU構成図内に残しているtop-bus-line/bottom-bus-line用。これらは見た目には
+   表示しない位置参照用の要素（script.js側がgetBoundingClientRect()で左端の矢印の
+   座標を読み取るためだけに残している）なので、fillもstrokeも持たせず完全に
+   不可視にする。実際に見える上側バス・下側バスは、.bus-arrowとして
+   別SVG側（#progmem-row-connector/#datamem-row-connector）に描かれる */
+.bus-position-reference {
+    fill: none;
+    stroke: none;
+}
+
+table {
+    border-collapse: collapse;
+    width: auto;
+}
+
+/* メモリ表の列の幅は固定にして、命令や数値を書き換えても表の幅が変わらないようにする
+   （表の右端がずれないため、バスの矢印の接続位置も安定する）。
+   2つのメモリの表は同じ幅（200px）・同じ番地の列幅にそろえ、残りを命令・数値の列に使う。
+   プログラムメモリは、上級者用の最長の命令表記（STORE_A など）と、オペランド入力欄が収まる幅 */
+.memory-table {
+    table-layout: fixed;
+    width: 200px;
+}
+
+.col-address {
+    width: 34px;
+}
+
+.col-instruction {
+    width: 94px;
+}
+
+.col-operand {
+    width: 72px;
+}
+
+.col-value {
+    width: 166px;
+}
+/* メモリ表の文字（1.03em）は小さくせず、行の上下の余白と高さだけを詰めている。
+   CPU構成図のバス・下側の装置は、この表の高さを基準に配置される */
+th, td {
+    border: 1px solid #ccc;
+    padding: 0.05em 0.3em;
+    text-align: left;
+    font-size: 1.03em;
+    line-height: 1.15;
+}
+
+/* 表の中の入力欄も、表の文字と同じ大きさにそろえ、枠・余白を詰めて背を低くする */
+td input {
+    font-size: inherit;
+    height: 1.2em;
+    padding: 0 3px;
+    border: 1px solid #888;
+    box-sizing: border-box;
+}
+
+/* 行の高さは、空の行でも命令・数値を入れた行でも同じにする（入力欄の有無で表の高さが
+   変わると、バスやレジスタなど下側の装置の位置がそのたびにずれてしまうため） */
+#program-memory-body tr,
+#data-memory-body tr {
+    height: 23px;
+}
+th {
+    background: #eee;
+}
+
+#program-memory-body tr {
+    cursor: pointer;
+}
+
+#program-memory-body tr:hover {
+    background: #f0f0f0;
+}
+
+/* パネルの背景色（水色・黄緑）より、選択中・実行中の行が確実に目立つよう
+   はっきりした色にしている */
+#program-memory-body tr.selected {
+    background: #8ecbf5;
+}
+
+#program-memory-body tr.current {
+    outline: 2px solid #ff9800;
+    outline-offset: -2px;
+}
+
+/* 現在実行中（アニメーション再生中）の番地を示す行の強調表示。
+   制御装置からこの行へ伸びる黒い矢印（.control-row-arrow）の着地点でもある。
+   .current（プログラムカウンタの行。outlineのみ）とは見た目をはっきり分け、
+   背景を塗りつぶして「今まさに実行している行」であることを示す */
+#program-memory-body tr.executing {
+    background: #ffe0b2;
+}
+
+/* アニメーション中にアクセスしているデータメモリの行（読み取り・書き込み対象） */
+#data-memory-body tr.accessing {
+    background: #ffe0b2;
+    outline: 2px solid #ff5722;
+    outline-offset: -2px;
+}
+
+/* JUMP命令の移動先として示すプログラムメモリの行（.current・.executingと区別するため青の破線） */
+#program-memory-body tr.jump-target {
+    outline: 2px dashed #1976d2;
+    outline-offset: -2px;
+}
+
+/* 命令の取り出し中（①〜④）に、実行対象のプログラムメモリの行をさらに強調する */
+#program-memory-body tr.executing.fetching {
+    background: #ffcc80;
+    outline: 3px solid #ff5722;
+    outline-offset: -3px;
+}
+
+/* 入力欄はセルの幅いっぱいにして、余白を残さない */
+.data-memory-input,
+.program-memory-operand-input {
+    width: 100%;
+}
+
+/* --- 命令編集（メモリ表の右側。従来版と同じく、ボタンは2列で並べる） --- */
+
+.footer-label {
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+#command-column {
+    flex: 0 0 auto;
+    margin-left: 0.6em;
+}
+
+#instruction-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4em;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    padding: 0.4em 0.5em;
+    width: max-content;
+}
+
+#instruction-buttons {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.3em;
+}
+
+.instruction-button,
+#clear-button,
+#insert-row-button,
+#delete-row-button {
+    padding: 0.3em 0.7em;
+    cursor: pointer;
+    white-space: nowrap;
+}
+button:disabled,
+input:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
